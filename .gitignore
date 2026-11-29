@@ -1,0 +1,10 @@
+build/
+bin/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.res
+Blackroom_modelmap*.txt
+Blackroom_shadermap.txt
+/release/
