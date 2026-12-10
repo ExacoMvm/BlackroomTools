@@ -2,7 +2,7 @@
 //
 // Reads GTA V's drawables (.ydr / .ydd / .yft) and texture dictionaries (.ytd) through CodeWalker.Core and computes
 // the same content hashes the add-on computes for the vertex buffers / textures the game creates, with names.
-// Usage: ModelMap.exe <GTA V folder> <output file> [--extra <mod folder>]... [--only-extra] [--filter <text>]
+// Usage: ModelMap.exe <GTA V folder> <output file> [--extra <mod folder>]... [--only-extra] [--base <GTA V folder>] [--filter <text>]
 // Only reads game files. C# 5 syntax (.NET Framework csc). Also compiled into NameExtractor.exe (tools\NameExtractor).
 
 using System;
@@ -145,6 +145,38 @@ static class Program
         }
     }
 
+    // Every file entry of an archive and its nested archives (root named rel)
+    static List<RpfFileEntry> Entries(string path, string rel)
+    {
+        RpfFile r = new RpfFile(path, rel);
+        r.ScanStructure(s => { }, e => Err.WriteLine("RPF: " + e));
+        List<RpfFile> all = new List<RpfFile>();
+        CollectRpfs(r, all);
+        List<RpfFileEntry> list = new List<RpfFileEntry>();
+        foreach (RpfFile f in all)
+        {
+            if (f.AllEntries == null) continue;
+            foreach (RpfEntry e in f.AllEntries)
+            {
+                RpfFileEntry fe = e as RpfFileEntry;
+                if (fe != null) list.Add(fe);
+            }
+        }
+        return list;
+    }
+
+    // Path + stored size + resource flags (or unpacked size): equal = the same file as the game's
+    static string Sig(RpfFileEntry fe)
+    {
+        StringBuilder sb = new StringBuilder(fe.Path.ToLowerInvariant());
+        sb.Append('|').Append(fe.FileSize);
+        RpfResourceFileEntry re = fe as RpfResourceFileEntry;
+        RpfBinaryFileEntry be = fe as RpfBinaryFileEntry;
+        if (re != null) sb.Append("|r").Append(re.SystemFlags.Value).Append('|').Append(re.GraphicsFlags.Value);
+        else if (be != null) sb.Append("|b").Append(be.FileUncompressedSize);
+        return sb.ToString();
+    }
+
     // Output for messages: the console (ModelMap.exe), or the Name Extractor window's log (NameExtractor.exe)
     public static TextWriter Out = Console.Out, Err = Console.Error;
 
@@ -159,10 +191,15 @@ static class Program
         List<string> pos = new List<string>(), extra = new List<string>();
         string filter = "";
         bool onlyExtra = false;   // skip the game files (to merge with an existing map or for tests)
+        // GTA V Legacy (OpenIV mods folder): an archive under an extra folder whose relative path is also in this game folder
+        // (mods\update\update.rpf = <GTA V>\update\update.rpf) is a full copy of the game's; only its entries that differ
+        // from the game's copy are read (same path, size and resource flags = unchanged)
+        string baseDir = null;
         for (int i = 0; i < args.Length; ++i)
         {
             if (args[i] == "--extra" && i + 1 < args.Length) extra.Add(args[++i]);
             else if (args[i] == "--only-extra") onlyExtra = true;
+            else if (args[i] == "--base" && i + 1 < args.Length) baseDir = args[++i];
             else if (args[i] == "--filter" && i + 1 < args.Length) filter = args[++i].ToLowerInvariant();
             else pos.Add(args[i]);
         }
@@ -170,6 +207,7 @@ static class Program
         {
             Err.WriteLine("usage: ModelMap <GTA V folder> <output file> [--extra <mod folder>]... [--filter <drawable name text>]");
             Err.WriteLine("  --extra: also read every .rpf and loose .ydr / .yft / .ydd / .ytd file under that folder (mods)");
+            Err.WriteLine("  --base <GTA V folder>: archives in an extra folder that copy a game archive (OpenIV mods folder) only add what differs");
             return 1;
         }
         args = pos.ToArray();
@@ -191,11 +229,31 @@ static class Program
                 {
                     try
                     {
-                        RpfFile r = new RpfFile(path, path);
-                        List<RpfFile> all = new List<RpfFile>();
-                        r.ScanStructure(s => { }, e => Err.WriteLine("RPF: " + e));
-                        CollectRpfs(r, all);   // nested archives too
-                        foreach (RpfFile sub in all) AddRpfEntries(sub, items);
+                        string rel = path.Substring(dir.TrimEnd('\\', '/').Length).TrimStart('\\', '/');
+                        string game = baseDir != null ? Path.Combine(baseDir, rel) : null;
+                        if (game != null && File.Exists(game) && !string.Equals(Path.GetFullPath(game), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Same root name for both copies, so the entry paths line up
+                            HashSet<string> same = new HashSet<string>();
+                            foreach (RpfFileEntry fe in Entries(game, rel)) same.Add(Sig(fe));
+                            int kept = 0, total = 0;
+                            foreach (RpfFileEntry fe in Entries(path, rel))
+                            {
+                                ++total;
+                                if (same.Contains(Sig(fe))) continue;
+                                items.Add(new Item { Fe = fe, NameLower = fe.NameLower, Where = path + " : " + fe.Path });
+                                ++kept;
+                            }
+                            Out.WriteLine(rel + ": copy of the game's archive, " + kept + " of " + total + " files changed");
+                        }
+                        else
+                        {
+                            RpfFile r = new RpfFile(path, path);
+                            List<RpfFile> all = new List<RpfFile>();
+                            r.ScanStructure(s => { }, e => Err.WriteLine("RPF: " + e));
+                            CollectRpfs(r, all);   // nested archives too
+                            foreach (RpfFile sub in all) AddRpfEntries(sub, items);
+                        }
                     }
                     catch (Exception ex) { Err.WriteLine("Failed " + path + ": " + ex.Message); }
                 }

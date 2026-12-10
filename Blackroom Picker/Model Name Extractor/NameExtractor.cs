@@ -2,7 +2,10 @@
 //
 // Installs the game's list (Blackroom_GameNames.dat, shipped next to this .exe) and reads a mods folder (every .rpf and
 // loose .ydr / .yft / .ydd / .ytd) into Blackroom_ModNames.dat, both in <plugins>\Blackroom\, where the probe add-on
-// (BlackroomProbe.addon64) loads them at the next game start. The reading is ModelMap's (tools\ModelMap\Program.cs,
+// (BlackroomProbe.addon64) loads them at the next game start. Game dropdown: FiveM (FiveM.app\mods, FiveM.app\plugins) or
+// GTA V Legacy (<GTA V>\mods = OpenIV mods folder, add-on folder = <GTA V>, where Blackroom.addon64 sits). The OpenIV mods
+// folder holds full copies of game archives (mods\update\update.rpf, mods\x64e.rpf, dlcpacks): ModelMap --base reads only
+// the files in them that differ from the game's own copy (the game names come from Blackroom_GameNames.dat). The reading is ModelMap's (tools\ModelMap\Program.cs,
 // compiled in). CodeWalker is not included: CodeWalker.Core.dll and SharpDX*.dll load from the user's own CodeWalker
 // folder (picked in the window, remembered in %LOCALAPPDATA%\Blackroom\NameExtractor.txt; or the .exe's folder).
 //
@@ -240,9 +243,16 @@ namespace Blackroom
     class MainForm : Form
     {
         TextBox gta, mods, plugins, codewalker, log;
+        ComboBox game;
+        Label pluginsLabel, lastLabel;
+        ToolTip tips = new ToolTip();
         CheckBox readMods, gameList;
         Button run;
         int failedFiles;
+        string autoMods = "", autoPlugins = "";
+        static readonly string FiveM = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"FiveM\FiveM.app");
+        static readonly string GameFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Blackroom\Game.txt");
+        bool Legacy { get { return game.SelectedIndex == 1; } }
 
         public MainForm()
         {
@@ -251,40 +261,96 @@ namespace Blackroom
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 412);
+            ClientSize = new Size(560, 444);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Controls.Add(new Label { Text = "Adds model and texture names from your mods to the Blackroom picker (Fill By Name).", Location = new Point(10, 12), AutoSize = true });
 
-            string fivem = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"FiveM\FiveM.app");
-            gta = Row("GTA V folder:", 44, FindGta());
-            mods = Row("Mods folder:", 76, Directory.Exists(Path.Combine(fivem, "mods")) ? Path.Combine(fivem, "mods") : "");
-            plugins = Row("Plugins folder:", 108, Directory.Exists(Path.Combine(fivem, "plugins")) ? Path.Combine(fivem, "plugins") : "");
-            codewalker = Row("CodeWalker:", 140, NameExtractor.FindCodeWalker());
+            Controls.Add(new Label { Text = "Game:", Location = new Point(10, 47), AutoSize = true });
+            game = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(110, 44), Size = new Size(160, 23) };
+            game.Items.AddRange(new object[] { "FiveM", "GTA V Legacy" });
+            Controls.Add(game);
+            tips.SetToolTip(game, "FiveM: reads FiveM.app\\mods, writes to FiveM.app\\plugins.\nGTA V Legacy (single player): reads the OpenIV mods folder in your GTA V folder,\nwrites next to Blackroom.addon64 in your GTA V folder.");
+            gta = Row("GTA V folder:", 76, FindGta());
+            mods = Row("Mods folder:", 108, "");
+            plugins = Row("Plugins folder:", 140, "");
+            pluginsLabel = lastLabel;
+            codewalker = Row("CodeWalker:", 172, NameExtractor.FindCodeWalker());
+            game.SelectedIndex = LoadGame();
+            ApplyGame(true);
+            game.SelectedIndexChanged += delegate { ApplyGame(true); SaveGame(); };
+            // GTA V Legacy: the mods / add-on folders follow the GTA V folder until they are changed by hand
+            gta.TextChanged += delegate { if (Legacy) ApplyGame(false); };
             new ToolTip().SetToolTip(codewalker, "Your CodeWalker folder (the one with CodeWalker.Core.dll and SharpDX.dll).\nCodeWalker is not included with Blackroom: get it from its GitHub releases page.\nOnly needed to read the mods folder.");
 
-            readMods = new CheckBox { Text = "Read the mods folder", Checked = true, Location = new Point(110, 172), AutoSize = true };
-            gameList = new CheckBox { Text = "Reinstall the game name list", Checked = false, Location = new Point(290, 172), AutoSize = true };
+            readMods = new CheckBox { Text = "Read the mods folder", Checked = true, Location = new Point(110, 204), AutoSize = true };
+            gameList = new CheckBox { Text = "Reinstall the game name list", Checked = false, Location = new Point(290, 204), AutoSize = true };
             Controls.Add(readMods);
             Controls.Add(gameList);
             new ToolTip().SetToolTip(gameList, "Copies Blackroom_GameNames.dat (next to this tool) into plugins\\Blackroom.\nIt is copied anyway when plugins\\Blackroom has none. Does not read GTA V.");
 
-            run = new Button { Text = "Process", Location = new Point(110, 202), Size = new Size(90, 26) };
+            run = new Button { Text = "Process", Location = new Point(110, 234), Size = new Size(90, 26) };
             run.Click += delegate { Start(); };
             Controls.Add(run);
 
-            log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(110, 238), Size = new Size(440, 162), BackColor = SystemColors.Window };
+            log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(110, 270), Size = new Size(440, 162), BackColor = SystemColors.Window };
             Controls.Add(log);
+        }
+
+        // Folder defaults for the picked game (force: a game switch). Otherwise a folder changed by hand is kept.
+        void ApplyGame(bool force)
+        {
+            string m, p;
+            if (Legacy)
+            {
+                string g = gta.Text.Trim().Trim('"');
+                bool ok = g.Length > 0 && File.Exists(Path.Combine(g, "GTA5.exe"));
+                m = ok && Directory.Exists(Path.Combine(g, "mods")) ? Path.Combine(g, "mods") : "";
+                p = ok ? g : "";
+                pluginsLabel.Text = "Add-on folder:";
+                tips.SetToolTip(mods, "Your OpenIV mods folder (<GTA V>\\mods). Only files that differ from the game's own are read.");
+                tips.SetToolTip(plugins, "The folder with Blackroom.addon64 (your GTA V folder). The lists go into its Blackroom folder.\nThe picker also needs BlackroomProbe.addon64 in this folder.");
+            }
+            else
+            {
+                m = Directory.Exists(Path.Combine(FiveM, "mods")) ? Path.Combine(FiveM, "mods") : "";
+                p = Directory.Exists(Path.Combine(FiveM, "plugins")) ? Path.Combine(FiveM, "plugins") : "";
+                pluginsLabel.Text = "Plugins folder:";
+                tips.SetToolTip(mods, "FiveM.app\\mods (or any folder with .rpf / .ydr / .yft / .ydd / .ytd files).");
+                tips.SetToolTip(plugins, "FiveM.app\\plugins. The lists go into plugins\\Blackroom.");
+            }
+            if (force || mods.Text.Length == 0 || mods.Text == autoMods) mods.Text = m;
+            if (force || plugins.Text.Length == 0 || plugins.Text == autoPlugins) plugins.Text = p;
+            autoMods = m;
+            autoPlugins = p;
+        }
+
+        static int LoadGame()
+        {
+            try { if (File.Exists(GameFile) && File.ReadAllText(GameFile).Trim() == "Legacy") return 1; } catch { }
+            return 0;
+        }
+
+        void SaveGame()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(GameFile));
+                File.WriteAllText(GameFile, Legacy ? "Legacy" : "FiveM");
+            }
+            catch { }
         }
 
         TextBox Row(string label, int y, string value)
         {
-            Controls.Add(new Label { Text = label, Location = new Point(10, y + 3), AutoSize = true });
+            lastLabel = new Label { Text = label, Location = new Point(10, y + 3), AutoSize = true };
+            Controls.Add(lastLabel);
             TextBox t = new TextBox { Text = value, Location = new Point(110, y), Size = new Size(400, 23) };
+            Label lbl = lastLabel;
             Button b = new Button { Text = "...", Location = new Point(516, y - 1), Size = new Size(34, 25) };
             b.Click += delegate
             {
-                using (FolderBrowserDialog d = new FolderBrowserDialog { SelectedPath = t.Text, Description = label.TrimEnd(':') })
+                using (FolderBrowserDialog d = new FolderBrowserDialog { SelectedPath = t.Text, Description = lbl.Text.TrimEnd(':') })
                     if (d.ShowDialog(this) == DialogResult.OK) t.Text = d.SelectedPath;
             };
             Controls.Add(t);
@@ -300,8 +366,17 @@ namespace Blackroom
                 {
                     using (RegistryKey k = Registry.LocalMachine.OpenSubKey(key))
                     {
-                        string p = k != null ? k.GetValue("InstallFolder") as string : null;
-                        if (!string.IsNullOrEmpty(p) && File.Exists(Path.Combine(p, "GTA5.exe"))) return p.TrimEnd('\\');
+                        if (k == null) continue;
+                        // Rockstar launcher, then Steam / Epic (Steam's value can end in an extra \GTAV)
+                        foreach (string v in new[] { "InstallFolder", "InstallFolderSteam", "InstallFolderEpic" })
+                        {
+                            string p = k.GetValue(v) as string;
+                            if (string.IsNullOrEmpty(p)) continue;
+                            p = p.TrimEnd('\\');
+                            if (File.Exists(Path.Combine(p, "GTA5.exe"))) return p;
+                            string up = Path.GetDirectoryName(p);
+                            if (!string.IsNullOrEmpty(up) && File.Exists(Path.Combine(up, "GTA5.exe"))) return up;
+                        }
                     }
                 }
                 catch { }
@@ -321,7 +396,7 @@ namespace Blackroom
         {
             string g = gta.Text.Trim().Trim('"'), m = mods.Text.Trim().Trim('"'), p = plugins.Text.Trim().Trim('"');
             if (!File.Exists(Path.Combine(g, "GTA5.exe"))) { Fail("GTA V folder: GTA5.exe is not in that folder."); return; }
-            if (!Directory.Exists(p)) { Fail("Plugins folder not found."); return; }
+            if (!Directory.Exists(p)) { Fail(Legacy ? "Add-on folder not found." : "Plugins folder not found."); return; }
             if (readMods.Checked && !Directory.Exists(m)) { Fail("Mods folder not found."); return; }
             string c = codewalker.Text.Trim().Trim('"');
             if (readMods.Checked)
@@ -334,21 +409,23 @@ namespace Blackroom
                 NameExtractor.CwDir = c;
                 NameExtractor.RememberCodeWalker(c);
             }
-            bool doMods = readMods.Checked, replaceGame = gameList.Checked;
+            bool doMods = readMods.Checked, replaceGame = gameList.Checked, legacy = Legacy;
             run.Enabled = false;
             log.Clear();
             failedFiles = 0;
-            Thread t = new Thread(delegate () { Work(g, m, p, doMods, replaceGame); });
+            Thread t = new Thread(delegate () { Work(g, m, p, doMods, replaceGame, legacy); });
             t.IsBackground = true;
             t.Start();
         }
 
         void Fail(string s) { MessageBox.Show(this, s, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
 
-        void Work(string g, string m, string p, bool doMods, bool replaceGame)
+        void Work(string g, string m, string p, bool doMods, bool replaceGame, bool legacy)
         {
             try
             {
+                if (legacy && !File.Exists(Path.Combine(p, "BlackroomProbe.addon64")))
+                    Log("Note: BlackroomProbe.addon64 is not in " + p + ". The picker needs it there, next to Blackroom.addon64.");
                 string dir = Path.Combine(p, "Blackroom");
                 Directory.CreateDirectory(dir);
                 string game = Path.Combine(dir, "Blackroom_GameNames.dat");
@@ -370,7 +447,9 @@ namespace Blackroom
                     Log("");
                     Log("Reading " + m + " (large mod packs take a few minutes) ...");
                     string tmp = Path.Combine(Path.GetTempPath(), "Blackroom_modnames_" + Guid.NewGuid().ToString("N") + ".txt");
-                    int rc = RunModelMap(new[] { g, tmp, "--extra", m, "--only-extra" });
+                    // GTA V Legacy: the OpenIV mods folder copies whole game archives; read only what differs from the game's
+                    int rc = RunModelMap(legacy ? new[] { g, tmp, "--extra", m, "--only-extra", "--base", g }
+                                                : new[] { g, tmp, "--extra", m, "--only-extra" });
                     if (rc != 0 || !File.Exists(tmp)) throw new Exception("Reading the mods failed (see the lines above).");
                     string outPath = Path.Combine(dir, "Blackroom_ModNames.dat");
                     try { NamesFile.Pack(tmp, outPath); }

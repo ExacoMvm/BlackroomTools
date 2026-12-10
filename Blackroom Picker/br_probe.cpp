@@ -778,13 +778,93 @@ static void on_destroy_device(device *)
 
 #include "br_probe_map.inl"
 
+// ReShade 6.6.2 support (same scheme as br_register_addon in addon\src\br_addon.cpp). reshade::register_addon() asks for
+// the ImGui function table of the ImGui this probe is compiled with (1.92.5 = 19250), which only ReShade 6.7.0+ serves;
+// 6.6.x serves 1.92.2b (19222) and the probe would not load. Both tables list the same functions in the same order,
+// and the probe's overlay only uses GetIO().DisplaySize, GetForegroundDrawList, CalcTextSize, GetTextLineHeight and
+// ImDrawList::AddRectFilled / AddText, all identical in both. So: register, then take 19250, else 19222. When
+// ReShade's file version says < 6.7, ask for 19222 straight away (no "Failed to retrieve ImGui function table" error).
+static uint32_t g_pr_imgui_table = 0;
+static unsigned g_pr_reshade_ver[4] = {};
+
+static void pr_read_reshade_version(HMODULE rs)
+{
+    using GetSizeFn = DWORD(WINAPI *)(LPCWSTR, LPDWORD);
+    using GetInfoFn = BOOL(WINAPI *)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using QueryFn = BOOL(WINAPI *)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
+    HMODULE ver = LoadLibraryW(L"version.dll");   // by name, so build_probe.bat needs no new library
+    if (ver == nullptr)
+        return;
+    const auto get_size = reinterpret_cast<GetSizeFn>(GetProcAddress(ver, "GetFileVersionInfoSizeW"));
+    const auto get_info = reinterpret_cast<GetInfoFn>(GetProcAddress(ver, "GetFileVersionInfoW"));
+    const auto query = reinterpret_cast<QueryFn>(GetProcAddress(ver, "VerQueryValueW"));
+    wchar_t path[MAX_PATH] = L"";
+    if (get_size != nullptr && get_info != nullptr && query != nullptr && GetModuleFileNameW(rs, path, MAX_PATH) != 0)
+    {
+        DWORD dummy = 0;
+        const DWORD n = get_size(path, &dummy);
+        std::vector<uint8_t> buf(n);
+        VS_FIXEDFILEINFO *fi = nullptr;
+        UINT len = 0;
+        if (n != 0 && get_info(path, 0, n, buf.data()) && query(buf.data(), L"\\", reinterpret_cast<LPVOID *>(&fi), &len) &&
+            fi != nullptr && len >= sizeof(VS_FIXEDFILEINFO) && fi->dwSignature == 0xFEEF04BD)
+        {
+            g_pr_reshade_ver[0] = HIWORD(fi->dwFileVersionMS);
+            g_pr_reshade_ver[1] = LOWORD(fi->dwFileVersionMS);
+            g_pr_reshade_ver[2] = HIWORD(fi->dwFileVersionLS);
+            g_pr_reshade_ver[3] = LOWORD(fi->dwFileVersionLS);
+        }
+    }
+    FreeLibrary(ver);
+}
+
+static bool pr_register_addon(HMODULE module)
+{
+    reshade::internal::get_current_module_handle(module);   // seeds the handles the other reshade:: calls use
+    const HMODULE rs = reshade::internal::get_reshade_module_handle();
+    if (rs == nullptr)
+        return false;
+    const auto reg = reinterpret_cast<bool(*)(void *, uint32_t)>(GetProcAddress(rs, "ReShadeRegisterAddon"));
+    if (reg == nullptr || !reg(module, RESHADE_API_VERSION))
+        return false;
+
+    pr_read_reshade_version(rs);
+    const unsigned v = g_pr_reshade_ver[0] * 10000u + g_pr_reshade_ver[1] * 100u + g_pr_reshade_ver[2];
+    const bool known = g_pr_reshade_ver[0] != 0;
+
+    const auto get_table = reinterpret_cast<const imgui_function_table *(*)(uint32_t)>(GetProcAddress(rs, "ReShadeGetImGuiFunctionTable"));
+    const imgui_function_table *table = nullptr;
+    if (get_table != nullptr)
+    {
+        if (!known || v >= 60700u)
+        {
+            table = get_table(IMGUI_VERSION_NUM);
+            g_pr_imgui_table = IMGUI_VERSION_NUM;
+        }
+        if (table == nullptr)
+        {
+            table = get_table(19222);   // ImGui 1.92.2b (ReShade 6.6.x), same function list as 19250
+            g_pr_imgui_table = 19222;
+        }
+    }
+    if (table == nullptr)
+    {
+        const auto unreg = reinterpret_cast<void(*)(void *)>(GetProcAddress(rs, "ReShadeUnregisterAddon"));
+        if (unreg != nullptr)
+            unreg(module);
+        return false;
+    }
+    ::imgui_function_table_instance() = table;
+    return true;
+}
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 {
     switch (reason)
     {
     case DLL_PROCESS_ATTACH:
     {
-        if (!reshade::register_addon(module))
+        if (!pr_register_addon(module))   // reshade::register_addon + ImGui 1.92.2b fallback (ReShade 6.6.2)
             return FALSE;
         g_module = module;
         wchar_t path[MAX_PATH] = L"";
@@ -814,7 +894,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::reshade_present>(on_present);
         reshade::register_event<reshade::addon_event::reshade_overlay>(on_overlay);
 
-        write_out("\n=== Blackroom Probe loaded " + timestamp() + ", " + std::to_string(g_ps_names.size()) + " shader names ===\n");
+        {
+            char rsv[64] = "unknown";
+            if (g_pr_reshade_ver[0] != 0)
+                std::snprintf(rsv, sizeof(rsv), "%u.%u.%u", g_pr_reshade_ver[0], g_pr_reshade_ver[1], g_pr_reshade_ver[2]);
+            write_out("\n=== Blackroom Probe loaded " + timestamp() + ", " + std::to_string(g_ps_names.size()) + " shader names, ReShade " +
+                rsv + ", ImGui table " + std::to_string(g_pr_imgui_table) + (g_pr_imgui_table == 19222 ? " (ReShade 6.6 compatibility)" : "") + " ===\n");
+        }
         break;
     }
     case DLL_PROCESS_DETACH:

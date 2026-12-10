@@ -8,6 +8,12 @@
 // (remembered in %LOCALAPPDATA%\Blackroom\WeatherPreset.txt, or the .exe's folder). Only reads game and mod files;
 // no network, no other processes. Build: build.bat. C# 5 syntax (.NET Framework csc).
 //
+// Game dropdown: FiveM (unchanged: pick the timecycle .rpf, writes to FiveM.app\plugins) or GTA V Legacy (single player):
+// pick the OpenIV mods folder (<GTA V>\mods); the tool searches all of it. Archives there that copy a game archive
+// (mods\update\update.rpf, mods\x64e.rpf, update\x64\dlcpacks\...) only count where a file differs from the game's own copy;
+// archives the game doesn't have (add-on dlcpacks) count whole. The .dat goes to <GTA V>\Blackroom\Weather (Blackroom.addon64
+// sits in the GTA V folder in single player).
+//
 // .dat (text, read by addon\src\br_weather.cpp):
 //   BRWEATHER 1
 //   name <preset name>                         (shown in the add-on's list; the file name is used when missing)
@@ -51,7 +57,7 @@ namespace Blackroom
         {
             AppDomain.CurrentDomain.AssemblyResolve += Resolve;
             // No window (tests): WeatherPreset.exe --cli --gta <GTA V> --out <.dat> [--rpf <file or folder>] [--name <name>]
-            // [--codewalker <folder>]; messages in %TEMP%\BlackroomWeatherPreset_cli.txt
+            // [--codewalker <folder>] [--legacy <OpenIV mods folder>]; messages in %TEMP%\BlackroomWeatherPreset_cli.txt
             if (args.Length > 0)
             {
                 if (args[0] == "--cli") return Cli(args);
@@ -66,6 +72,7 @@ namespace Blackroom
         static int Cli(string[] args)
         {
             string gta = null, rpf = null, outPath = null, name = null, cw = null;
+            bool legacy = false;
             for (int i = 1; i + 1 < args.Length; i += 2)
             {
                 if (args[i] == "--gta") gta = args[i + 1];
@@ -73,6 +80,7 @@ namespace Blackroom
                 else if (args[i] == "--out") outPath = args[i + 1];
                 else if (args[i] == "--name") name = args[i + 1];
                 else if (args[i] == "--codewalker") cw = args[i + 1];
+                else if (args[i] == "--legacy") { rpf = args[i + 1]; legacy = true; }
             }
             using (StreamWriter w = new StreamWriter(Path.Combine(Path.GetTempPath(), "BlackroomWeatherPreset_cli.txt"), false))
             {
@@ -81,16 +89,16 @@ namespace Blackroom
                 if (bad != null) { w.WriteLine("Error: " + bad); return 3; }
                 if (gta == null || outPath == null) { w.WriteLine("Error: --gta and --out are needed"); return 1; }
                 if (name == null) name = string.IsNullOrEmpty(rpf) ? "GTA V" : Path.GetFileNameWithoutExtension(rpf.TrimEnd('\\', '/'));
-                try { return RunMaker(gta, rpf, outPath, name, w); }
+                try { return RunMaker(gta, rpf, outPath, name, w, legacy); }
                 catch (Exception ex) { w.WriteLine("Error: " + ex); return 2; }
             }
         }
 
         // Kept in its own method: CodeWalker types load only here, after CwDir is set
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        public static int RunMaker(string gta, string rpf, string outPath, string name, TextWriter log)
+        public static int RunMaker(string gta, string rpf, string outPath, string name, TextWriter log, bool legacy)
         {
-            return Maker.Run(gta, rpf, outPath, name, log);
+            return Maker.Run(gta, rpf, outPath, name, log, legacy);
         }
 
         public static string CheckCodeWalker(string dir)
@@ -234,7 +242,8 @@ namespace Blackroom
                    (nameLower.Contains("_emitter_") || nameLower.Contains("_render_"));
         }
 
-        public static int Run(string gta, string mod, string outPath, string name, TextWriter log)
+        // legacy: mod = the OpenIV mods folder (see the top of this file)
+        public static int Run(string gta, string mod, string outPath, string name, TextWriter log, bool legacy)
         {
             PtxFiles = new Dictionary<string, KeyValuePair<byte[], string>>();
             CodeWalker.GameFiles.GTA5Keys.LoadFromPath(gta, false, null);
@@ -242,24 +251,47 @@ namespace Blackroom
             List<Sample> samples = null;
 
             // GTA V first (update.rpf replaces common.rpf), then the mod on top
-            foreach (string rel in new[] { "common.rpf", @"update\update.rpf" })
+            foreach (string rel in legacy ? LegacyBase : new[] { "common.rpf", @"update\update.rpf" })
             {
+                if (legacy && rel == @"update\update2.rpf" && !File.Exists(Path.Combine(gta, rel))) continue;
                 string path = Path.Combine(gta, rel);
                 if (!File.Exists(path)) { log.WriteLine("Not found: " + path); continue; }
                 log.WriteLine("Reading " + rel + " ...");
                 ReadRpf(path, rel, false, cycles, ref samples, log);
             }
             int fromMod = 0;
-            if (!string.IsNullOrEmpty(mod))
+            if (legacy)
+            {
+                if (!Directory.Exists(mod)) throw new Exception("Mods folder not found: " + mod);
+                fromMod = ReadLegacyMods(gta, mod, cycles, ref samples, log);
+            }
+            else if (!string.IsNullOrEmpty(mod))
             {
                 log.WriteLine("Reading " + mod + " ...");
                 Dictionary<string, Cycle> modCycles = new Dictionary<string, Cycle>();
                 if (Directory.Exists(mod))
                 {
-                    foreach (string path in Directory.EnumerateFiles(mod, "*", SearchOption.AllDirectories))
+                    // FiveM loads the mods folder's archives by name: a later one replaces an earlier one's files
+                    List<string> files = new List<string>(Directory.EnumerateFiles(mod, "*", SearchOption.AllDirectories));
+                    files.Sort(StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, string> from = new Dictionary<string, string>();
+                    foreach (string path in files)
                     {
                         string nl = Path.GetFileName(path).ToLowerInvariant();
-                        if (nl.EndsWith(".rpf")) ReadRpf(path, path, true, modCycles, ref samples, log);
+                        if (nl.EndsWith(".rpf"))
+                        {
+                            HashSet<string> before = new HashSet<string>(modCycles.Keys);
+                            Dictionary<string, Cycle> one = new Dictionary<string, Cycle>();
+                            ReadRpf(path, path, true, one, ref samples, log);
+                            foreach (KeyValuePair<string, Cycle> kv in one)
+                            {
+                                if (before.Contains(kv.Key))
+                                    log.WriteLine("Note: w_" + kv.Key + ".xml is in " + from[kv.Key] + " and in " + Path.GetFileName(path) + "; " + Path.GetFileName(path) + " loads later and is used.");
+                                modCycles[kv.Key] = kv.Value;
+                                from[kv.Key] = Path.GetFileName(path);
+                            }
+                            if (one.Count > 0) log.WriteLine("Found in " + Path.GetFileName(path) + ": " + one.Count + " weather timecycle(s).");
+                        }
                         else if (IsWeatherFile(nl)) AddXml(File.ReadAllBytes(path), nl, path, true, modCycles, log);
                         else if (nl == "time.xml") ReadTime(File.ReadAllBytes(path), ref samples, path, log);
                         else if (IsPtxFile(nl, path.ToLowerInvariant())) PtxFiles[nl] = new KeyValuePair<byte[], string>(File.ReadAllBytes(path), path);
@@ -429,6 +461,131 @@ namespace Blackroom
             if (!Same(a[0].Value, b[0].Value)) return false;
             float[][] ua = a.Count > 1 ? a[1].Value : a[0].Value, ub = b.Count > 1 ? b[1].Value : b[0].Value;
             return Same(ua, ub);
+        }
+
+        // GTA V Legacy: the game's archives read first, in this order (update2.rpf only where the game has it)
+        static readonly string[] LegacyBase = { "common.rpf", @"update\update.rpf", @"update\update2.rpf" };
+
+        // A weather / time / particle file found in an archive
+        class Found { public string NameLower, Path; public byte[] Data; public bool Weather, Time; }
+
+        // Every weather (w_*.xml), time.xml and particle setting file of an archive and its nested archives (root named rel)
+        static List<Found> Collect(string path, string rel, TextWriter log)
+        {
+            List<Found> list = new List<Found>();
+            CodeWalker.GameFiles.RpfFile r = new CodeWalker.GameFiles.RpfFile(path, rel);
+            r.ScanStructure(s => { }, e => log.WriteLine("RPF: " + e));
+            List<CodeWalker.GameFiles.RpfFile> all = new List<CodeWalker.GameFiles.RpfFile>();
+            CollectRpfs(r, all);
+            foreach (CodeWalker.GameFiles.RpfFile f in all)
+            {
+                if (f.AllEntries == null) continue;
+                foreach (CodeWalker.GameFiles.RpfEntry e in f.AllEntries)
+                {
+                    CodeWalker.GameFiles.RpfFileEntry fe = e as CodeWalker.GameFiles.RpfFileEntry;
+                    if (fe == null) continue;
+                    bool weather = IsWeatherFile(fe.NameLower);
+                    bool time = fe.NameLower == "time.xml" && fe.Path.ToLowerInvariant().Replace('/', '\\').Contains(@"levels\gta5\");
+                    bool ptx = IsPtxFile(fe.NameLower, fe.Path.ToLowerInvariant());
+                    if (!weather && !time && !ptx) continue;
+                    byte[] data;
+                    try { data = fe.File.ExtractFile(fe); }
+                    catch (Exception ex) { log.WriteLine("Failed " + fe.Path + ": " + ex.Message); continue; }
+                    if (data == null) { log.WriteLine("No data: " + fe.Path); continue; }
+                    list.Add(new Found { NameLower = fe.NameLower, Path = fe.Path, Data = data, Weather = weather, Time = time });
+                }
+            }
+            return list;
+        }
+
+        static bool SameBytes(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; ++i) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        static int LegacyOrder(string relLower)
+        {
+            int i = Array.IndexOf(LegacyBase, relLower);
+            return i >= 0 ? i : LegacyBase.Length;
+        }
+
+        // GTA V Legacy: search the whole OpenIV mods folder. Returns the number of weathers the mods change.
+        static int ReadLegacyMods(string gta, string mods, Dictionary<string, Cycle> cycles, ref List<Sample> samples, TextWriter log)
+        {
+            string root = Path.GetFullPath(mods).TrimEnd('\\', '/');
+            log.WriteLine("Searching " + root + " for timecycles ...");
+            List<string> files = new List<string>(Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories));
+            // The game's own archives first (as the game loads them), then the rest (dlcpacks, add-ons) by path
+            files.Sort((a, b) =>
+            {
+                string ra = a.Substring(root.Length + 1).ToLowerInvariant(), rb = b.Substring(root.Length + 1).ToLowerInvariant();
+                int oa = LegacyOrder(ra), ob = LegacyOrder(rb);
+                return oa != ob ? oa.CompareTo(ob) : string.CompareOrdinal(ra, rb);
+            });
+            Dictionary<string, Cycle> modCycles = new Dictionary<string, Cycle>();
+            Dictionary<string, string> modFrom = new Dictionary<string, string>();
+            int archives = 0;
+            foreach (string path in files)
+            {
+                string rel = path.Substring(root.Length + 1);
+                string nl = Path.GetFileName(path).ToLowerInvariant();
+                List<Found> found;
+                bool copy = false;
+                if (nl.EndsWith(".rpf"))
+                {
+                    try
+                    {
+                        ++archives;
+                        found = Collect(path, rel, log);
+                        string game = Path.Combine(gta, rel);
+                        if (found.Count > 0 && File.Exists(game))
+                        {
+                            // A copy of a game archive: keep only the files that differ from the game's copy
+                            copy = true;
+                            Dictionary<string, byte[]> orig = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                            foreach (Found f in Collect(game, rel, log)) orig[f.Path] = f.Data;
+                            found = found.FindAll(f =>
+                            {
+                                byte[] o;
+                                return !orig.TryGetValue(f.Path, out o) || !SameBytes(o, f.Data);
+                            });
+                        }
+                    }
+                    catch (Exception ex) { log.WriteLine("Failed " + rel + ": " + ex.Message); continue; }
+                }
+                else
+                {
+                    // Loose files (not usual in an OpenIV mods folder)
+                    bool weather = IsWeatherFile(nl), time = nl == "time.xml";
+                    if (!weather && !time && !IsPtxFile(nl, path.ToLowerInvariant())) continue;
+                    found = new List<Found> { new Found { NameLower = nl, Path = rel, Data = File.ReadAllBytes(path), Weather = weather, Time = time } };
+                }
+                if (found.Count == 0) continue;
+                int nw = 0;
+                foreach (Found f in found)
+                {
+                    if (f.Weather)
+                    {
+                        string id = Path.GetFileNameWithoutExtension(f.NameLower).Substring(2);
+                        string before;
+                        if (modFrom.TryGetValue(id, out before))
+                            log.WriteLine("Note: " + f.NameLower + " is in " + before + " and in " + rel + "; the one in " + rel + " is used.");
+                        modFrom[id] = rel;
+                        AddXml(f.Data, f.NameLower, rel + "\\" + f.Path, true, modCycles, log);
+                        ++nw;
+                    }
+                    else if (f.Time) ReadTime(f.Data, ref samples, rel + "\\" + f.Path, log);
+                    else PtxFiles[f.NameLower] = new KeyValuePair<byte[], string>(f.Data, rel + "\\" + f.Path);
+                }
+                log.WriteLine("Found in " + rel + (copy ? " (changed from the game's copy)" : "") + ": " + nw + " weather timecycle(s), " + (found.Count - nw) + " other weather file(s).");
+            }
+            log.WriteLine("Searched " + archives + " archive(s).");
+            int n = 0;
+            foreach (KeyValuePair<string, Cycle> kv in modCycles) { cycles[kv.Key] = kv.Value; ++n; }
+            if (n == 0) log.WriteLine("Note: the mods folder changes no weather timecycle (w_*.xml), the preset is the same as your game's.");
+            return n;
         }
 
         static bool IsWeatherFile(string nameLower)
@@ -760,8 +917,15 @@ namespace Blackroom
     class MainForm : Form
     {
         TextBox gta, rpf, name, plugins, codewalker, log;
+        ComboBox game;
+        Label rpfLabel, pluginsLabel, lastLabel;
+        ToolTip tips = new ToolTip();
         Button run;
         string lastAutoName = "";
+        string fiveRpf = "", autoMods = "", autoPlugins = "";
+        static readonly string FiveM = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"FiveM\FiveM.app");
+        static readonly string GameFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Blackroom\Game.txt");
+        bool Legacy { get { return game.SelectedIndex == 1; } }
 
         public MainForm()
         {
@@ -770,65 +934,143 @@ namespace Blackroom
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 444);
+            ClientSize = new Size(560, 476);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Controls.Add(new Label { Text = "Makes a weather preset for Blackroom's Weather Detection from a timecycle mod (.rpf).", Location = new Point(10, 12), AutoSize = true });
 
-            string fivem = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"FiveM\FiveM.app");
-            gta = Row("GTA V folder:", 44, FindGta(), false);
-            rpf = Row("Timecycle .rpf:", 76, "", true);
-            new ToolTip().SetToolTip(rpf, "The .rpf with your timecycle (w_clear.xml, w_rain.xml, ...), e.g. from FiveM.app\\mods.\nEmpty = GTA V's own weathers. Weathers the mod doesn't change come from GTA V.");
-            Controls.Add(new Label { Text = "Preset name:", Location = new Point(10, 111), AutoSize = true });
-            name = new TextBox { Text = "GTA V", Location = new Point(110, 108), Size = new Size(400, 23) };
-            new ToolTip().SetToolTip(name, "Shown in Weather Detection. The file is <name>.dat in plugins\\Blackroom\\Weather.");
+            Controls.Add(new Label { Text = "Game:", Location = new Point(10, 47), AutoSize = true });
+            game = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(110, 44), Size = new Size(160, 23) };
+            game.Items.AddRange(new object[] { "FiveM", "GTA V Legacy" });
+            Controls.Add(game);
+            tips.SetToolTip(game, "FiveM: pick your timecycle .rpf, the preset goes to FiveM.app\\plugins.\nGTA V Legacy (single player): the tool searches your OpenIV mods folder for the timecycle,\nthe preset goes next to Blackroom.addon64 in your GTA V folder.");
+            gta = Row("GTA V folder:", 76, FindGta(), false);
+            rpf = Row("Timecycle .rpf:", 108, "", true);
+            rpfLabel = lastLabel;
+            Controls.Add(new Label { Text = "Preset name:", Location = new Point(10, 143), AutoSize = true });
+            name = new TextBox { Text = "GTA V", Location = new Point(110, 140), Size = new Size(400, 23) };
             Controls.Add(name);
             rpf.TextChanged += delegate
             {
                 // The name follows the .rpf until it is typed by hand
                 if (name.Text != lastAutoName) return;
                 string p = rpf.Text.Trim().Trim('"');
-                lastAutoName = p.Length == 0 ? "GTA V" : Path.GetFileNameWithoutExtension(p.TrimEnd('\\', '/'));
+                lastAutoName = p.Length == 0 ? "GTA V" : Legacy ? "My Timecycle" : Path.GetFileNameWithoutExtension(p.TrimEnd('\\', '/'));
                 name.Text = lastAutoName;
             };
             lastAutoName = name.Text;
-            plugins = Row("Plugins folder:", 140, Directory.Exists(Path.Combine(fivem, "plugins")) ? Path.Combine(fivem, "plugins") : "", false);
-            codewalker = Row("CodeWalker:", 172, WeatherPreset.FindCodeWalker(), false);
+            plugins = Row("Plugins folder:", 172, "", false);
+            pluginsLabel = lastLabel;
+            codewalker = Row("CodeWalker:", 204, WeatherPreset.FindCodeWalker(), false);
             new ToolTip().SetToolTip(codewalker, "Your CodeWalker folder (the one with CodeWalker.Core.dll and SharpDX.dll).\nCodeWalker is not included with Blackroom: get it from its GitHub releases page.");
 
-            run = new Button { Text = "Create Preset", Location = new Point(110, 206), Size = new Size(110, 26) };
+            run = new Button { Text = "Create Preset", Location = new Point(110, 238), Size = new Size(110, 26) };
             run.Click += delegate { Start(); };
             Controls.Add(run);
 
-            log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(110, 242), Size = new Size(440, 190), BackColor = SystemColors.Window };
+            log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(110, 274), Size = new Size(440, 190), BackColor = SystemColors.Window };
             Controls.Add(log);
+
+            game.SelectedIndex = LoadGame();
+            ApplyGame(true);
+            game.SelectedIndexChanged += delegate { ApplyGame(true); SaveGame(); };
+            // GTA V Legacy: the mods / add-on folders follow the GTA V folder until they are changed by hand
+            gta.TextChanged += delegate { if (Legacy) ApplyGame(false); };
+        }
+
+        // Labels, tips and folder defaults for the picked game (force: a game switch; otherwise a folder typed by hand stays).
+        // FiveM keeps its own timecycle .rpf across switches.
+        void ApplyGame(bool force)
+        {
+            string m, p;
+            if (Legacy)
+            {
+                if (force) fiveRpf = rpf.Text;
+                string g = gta.Text.Trim().Trim('"');
+                bool ok = g.Length > 0 && File.Exists(Path.Combine(g, "GTA5.exe"));
+                m = ok && Directory.Exists(Path.Combine(g, "mods")) ? Path.Combine(g, "mods") : "";
+                p = ok ? g : "";
+                rpfLabel.Text = "Mods folder:";
+                pluginsLabel.Text = "Add-on folder:";
+                tips.SetToolTip(rpf, "Your OpenIV mods folder (<GTA V>\\mods). The tool searches all of it for the timecycle (w_clear.xml, w_rain.xml, ...);\nfiles that are the same as the game's own are skipped. Empty = GTA V's own weathers.");
+                tips.SetToolTip(plugins, "The folder with Blackroom.addon64 (your GTA V folder). The preset goes to its Blackroom\\Weather folder.");
+                tips.SetToolTip(name, "Shown in Weather Detection. The file is <name>.dat in Blackroom\\Weather.");
+                if (force || rpf.Text.Length == 0 || rpf.Text == autoMods) rpf.Text = m;
+                autoMods = m;
+            }
+            else
+            {
+                p = Directory.Exists(Path.Combine(FiveM, "plugins")) ? Path.Combine(FiveM, "plugins") : "";
+                rpfLabel.Text = "Timecycle .rpf:";
+                pluginsLabel.Text = "Plugins folder:";
+                tips.SetToolTip(rpf, "The .rpf with your timecycle (w_clear.xml, w_rain.xml, ...), or a whole mods folder (\"...\" offers both).\nA folder is searched in FiveM's load order: a later .rpf replaces an earlier one's weathers.\nEmpty = GTA V's own weathers. Weathers the mods don't change come from GTA V.");
+                tips.SetToolTip(plugins, "FiveM.app\\plugins. The preset goes to plugins\\Blackroom\\Weather.");
+                tips.SetToolTip(name, "Shown in Weather Detection. The file is <name>.dat in plugins\\Blackroom\\Weather.");
+                if (force) rpf.Text = fiveRpf;
+            }
+            if (force || plugins.Text.Length == 0 || plugins.Text == autoPlugins) plugins.Text = p;
+            autoPlugins = p;
+        }
+
+        static int LoadGame()
+        {
+            try { if (File.Exists(GameFile) && File.ReadAllText(GameFile).Trim() == "Legacy") return 1; } catch { }
+            return 0;
+        }
+
+        void SaveGame()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(GameFile));
+                File.WriteAllText(GameFile, Legacy ? "Legacy" : "FiveM");
+            }
+            catch { }
         }
 
         TextBox Row(string label, int y, string value, bool file)
         {
-            Controls.Add(new Label { Text = label, Location = new Point(10, y + 3), AutoSize = true });
+            lastLabel = new Label { Text = label, Location = new Point(10, y + 3), AutoSize = true };
+            Controls.Add(lastLabel);
+            Label lbl = lastLabel;
             TextBox t = new TextBox { Text = value, Location = new Point(110, y), Size = new Size(400, 23) };
             Button b = new Button { Text = "...", Location = new Point(516, y - 1), Size = new Size(34, 25) };
             b.Click += delegate
             {
-                if (file)
+                if (file && !Legacy)
                 {
-                    using (OpenFileDialog d = new OpenFileDialog { Filter = "RPF archives (*.rpf)|*.rpf|All files (*.*)|*.*", Title = "Timecycle .rpf" })
+                    // FiveM: one timecycle .rpf, or a whole mods folder (archives stacked in load order)
+                    ContextMenuStrip menu = new ContextMenuStrip();
+                    menu.Items.Add("Pick a timecycle .rpf ...", null, delegate { PickRpf(t); });
+                    menu.Items.Add("Pick a mods folder ...", null, delegate
                     {
                         string cur = t.Text.Trim().Trim('"');
-                        string fivemMods = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"FiveM\FiveM.app\mods");
-                        if (cur.Length > 0 && Directory.Exists(Path.GetDirectoryName(cur))) d.InitialDirectory = Path.GetDirectoryName(cur);
-                        else if (Directory.Exists(fivemMods)) d.InitialDirectory = fivemMods;
-                        if (d.ShowDialog(this) == DialogResult.OK) t.Text = d.FileName;
-                    }
+                        string start = Directory.Exists(cur) ? cur : Path.Combine(FiveM, "mods");
+                        using (FolderBrowserDialog d = new FolderBrowserDialog { SelectedPath = start, Description = "Mods folder (every .rpf in it is searched, in FiveM's load order)" })
+                            if (d.ShowDialog(this) == DialogResult.OK) t.Text = d.SelectedPath;
+                    });
+                    menu.Show(b, new Point(0, b.Height));
                 }
                 else
-                    using (FolderBrowserDialog d = new FolderBrowserDialog { SelectedPath = t.Text, Description = label.TrimEnd(':') })
+                    using (FolderBrowserDialog d = new FolderBrowserDialog { SelectedPath = t.Text, Description = lbl.Text.TrimEnd(':') })
                         if (d.ShowDialog(this) == DialogResult.OK) t.Text = d.SelectedPath;
             };
             Controls.Add(t);
             Controls.Add(b);
             return t;
+        }
+
+        void PickRpf(TextBox t)
+        {
+            using (OpenFileDialog d = new OpenFileDialog { Filter = "RPF archives (*.rpf)|*.rpf|All files (*.*)|*.*", Title = "Timecycle .rpf" })
+            {
+                string cur = t.Text.Trim().Trim('"');
+                string fivemMods = Path.Combine(FiveM, "mods");
+                if (cur.Length > 0 && Directory.Exists(cur)) d.InitialDirectory = cur;
+                else if (cur.Length > 0 && Directory.Exists(Path.GetDirectoryName(cur))) d.InitialDirectory = Path.GetDirectoryName(cur);
+                else if (Directory.Exists(fivemMods)) d.InitialDirectory = fivemMods;
+                if (d.ShowDialog(this) == DialogResult.OK) t.Text = d.FileName;
+            }
         }
 
         static string FindGta()
@@ -839,8 +1081,17 @@ namespace Blackroom
                 {
                     using (RegistryKey k = Registry.LocalMachine.OpenSubKey(key))
                     {
-                        string p = k != null ? k.GetValue("InstallFolder") as string : null;
-                        if (!string.IsNullOrEmpty(p) && File.Exists(Path.Combine(p, "GTA5.exe"))) return p.TrimEnd('\\');
+                        if (k == null) continue;
+                        // Rockstar launcher, then Steam / Epic (Steam's value can end in an extra \GTAV)
+                        foreach (string v in new[] { "InstallFolder", "InstallFolderSteam", "InstallFolderEpic" })
+                        {
+                            string p = k.GetValue(v) as string;
+                            if (string.IsNullOrEmpty(p)) continue;
+                            p = p.TrimEnd('\\');
+                            if (File.Exists(Path.Combine(p, "GTA5.exe"))) return p;
+                            string up = Path.GetDirectoryName(p);
+                            if (!string.IsNullOrEmpty(up) && File.Exists(Path.Combine(up, "GTA5.exe"))) return up;
+                        }
                     }
                 }
                 catch { }
@@ -859,8 +1110,10 @@ namespace Blackroom
             string g = gta.Text.Trim().Trim('"'), r = rpf.Text.Trim().Trim('"'), p = plugins.Text.Trim().Trim('"'), c = codewalker.Text.Trim().Trim('"');
             string n = name.Text.Trim();
             if (!File.Exists(Path.Combine(g, "GTA5.exe"))) { Fail("GTA V folder: GTA5.exe is not in that folder."); return; }
+            bool legacy = Legacy;
+            if (legacy && r.Length > 0 && !Directory.Exists(r)) { Fail("Mods folder not found."); return; }
             if (r.Length > 0 && !File.Exists(r) && !Directory.Exists(r)) { Fail("Timecycle .rpf not found."); return; }
-            if (!Directory.Exists(p)) { Fail("Plugins folder not found."); return; }
+            if (!Directory.Exists(p)) { Fail(legacy ? "Add-on folder not found." : "Plugins folder not found."); return; }
             foreach (char ch in Path.GetInvalidFileNameChars()) n = n.Replace(ch, '_');
             if (n.Length == 0) { Fail("Type a preset name."); return; }
             string bad = WeatherPreset.CheckCodeWalker(c);
@@ -874,19 +1127,20 @@ namespace Blackroom
                 return;
             run.Enabled = false;
             log.Clear();
-            Thread t = new Thread(delegate () { Work(g, r, outPath, n); });
+            Thread t = new Thread(delegate () { Work(g, r, outPath, n, legacy); });
             t.IsBackground = true;
             t.Start();
         }
 
         void Fail(string s) { MessageBox.Show(this, s, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
 
-        void Work(string g, string r, string outPath, string n)
+        void Work(string g, string r, string outPath, string n, bool legacy)
         {
             try
             {
                 LogWriter w = new LogWriter(this);
-                WeatherPreset.RunMaker(g, r, outPath, n, w);
+                // GTA V Legacy with an empty mods folder field = GTA V's own weathers (same as FiveM with no .rpf)
+                WeatherPreset.RunMaker(g, r, outPath, n, w, legacy && r.Length > 0);
                 Log("");
                 Log("Done. In game: Weather Detection > " + n + " (the list is read when it opens).");
             }
